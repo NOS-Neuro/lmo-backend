@@ -13,6 +13,7 @@ DEFAULT_CORS_ORIGINS = (
     "https://vizai.io",
     "https://www.vizai.io",
     "https://vizai.app",
+    "https://lmo-frontend-git-codex-vizai-redesig-41034e-nos-neuros-projects.vercel.app",
 )
 
 

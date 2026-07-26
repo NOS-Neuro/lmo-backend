@@ -475,6 +475,7 @@ def test_cors_origins_follow_settings(monkeypatch):
         "https://vizai.io",
         "https://www.vizai.io",
         "https://vizai.app",
+        "https://lmo-frontend-git-codex-vizai-redesig-41034e-nos-neuros-projects.vercel.app",
     ]
 
 
@@ -498,6 +499,25 @@ def test_run_scan_preflight_allows_known_frontend_origin():
 
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "https://vizai.app"
+
+
+def test_run_scan_preflight_allows_redesign_preview_origin():
+    preview_origin = (
+        "https://lmo-frontend-git-codex-vizai-redesig-41034e-"
+        "nos-neuros-projects.vercel.app"
+    )
+    response = request_json(
+        main.app,
+        "OPTIONS",
+        "/run_scan",
+        headers={
+            "origin": preview_origin,
+            "access-control-request-method": "POST",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == preview_origin
 
 
 def test_contact_request_email_copy_is_clean(monkeypatch):
