@@ -542,3 +542,36 @@ def test_contact_request_email_copy_is_clean(monkeypatch):
     assert params["subject"] == "Contact Request: Acme Corp (Score: 81/100)"
     assert "New Contact Request from Scan" in params["html"]
     assert "<strong>Next step:</strong>" in params["html"]
+
+
+def test_run_scan_rejects_placeholder_business_name_before_captcha(monkeypatch):
+    reset_limiter()
+    calls = []
+    monkeypatch.setattr(routes, "verify_turnstile", lambda token, remote_ip=None: calls.append("captcha") or True)
+    monkeypatch.setattr(routes, "execute_run_scan", lambda **kwargs: calls.append("scan"))
+
+    response = request_json(main.app, "POST", "/run_scan", payload=make_payload(businessName="No Company"))
+
+    assert response.status_code == 400
+    body = response.json()
+    assert "real name" in body["error"]
+    assert body["detail"] == body["error"]
+    assert calls == []
+
+
+def test_run_scan_rejects_platform_website_before_captcha(monkeypatch):
+    reset_limiter()
+    calls = []
+    monkeypatch.setattr(routes, "verify_turnstile", lambda token, remote_ip=None: calls.append("captcha") or True)
+    monkeypatch.setattr(routes, "execute_run_scan", lambda **kwargs: calls.append("scan"))
+
+    response = request_json(
+        main.app,
+        "POST",
+        "/run_scan",
+        payload=make_payload(website="https://albertcancode.itch.io/paper-minecraft-121-update"),
+    )
+
+    assert response.status_code == 400
+    assert "own website" in response.json()["error"]
+    assert calls == []

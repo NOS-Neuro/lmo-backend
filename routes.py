@@ -9,6 +9,7 @@ from slowapi import Limiter
 from config import settings
 from db import get_db_conn, get_scan_record, return_db_conn
 from schemas import ScanRequest, ScanResponse, ScanStatusResponse
+from scan_input_rules import check_scan_request
 from scan_service import (
     execute_run_scan,
     get_client_ip_from_request,
@@ -78,6 +79,19 @@ def run_scan(
         client_ip = None
 
     user_agent = request.headers.get("user-agent")
+
+    # Turn away placeholder names and non-business links before spending the
+    # CAPTCHA token, so the visitor can fix the field and resubmit.
+    input_problem = check_scan_request(payload.businessName, str(payload.website))
+    if input_problem:
+        logger.info(
+            "Scan rejected due to invalid business input: biz=%s website=%s ip=%s",
+            payload.businessName,
+            payload.website,
+            client_ip,
+            extra={"request_id": request_id, "scan_id": "-"},
+        )
+        raise HTTPException(status_code=400, detail=input_problem)
 
     captcha_valid = verify_turnstile(payload.captchaToken, client_ip)
     if not captcha_valid:
