@@ -4,6 +4,7 @@ from typing import List, Optional
 import resend
 
 from config import settings
+from scan_input_rules import social_profile_platform
 
 
 logger = logging.getLogger("vizai")
@@ -157,6 +158,15 @@ def send_contact_request_notification(
 
     try:
         industry_text = industry if industry else "Not specified"
+        social_platform = social_profile_platform(website)
+        subject_prefix = "[Social-only] " if social_platform else ""
+        social_row = ""
+        if social_platform:
+            social_row = (
+                '<tr><td style="padding: 12px 0; border-bottom: 1px solid #e0e0e0; font-weight: bold; color: #666;">Lead Type:</td>'
+                '<td style="padding: 12px 0; border-bottom: 1px solid #e0e0e0; color: #b45309;"><strong>Social-only</strong> '
+                f"(gave a {social_platform} profile, no website). Check it's a real business.</td></tr>"
+            )
         html_content = f"""
         <!DOCTYPE html>
         <html>
@@ -173,6 +183,7 @@ def send_contact_request_notification(
                     <tr><td style="padding: 12px 0; border-bottom: 1px solid #e0e0e0; font-weight: bold; color: #666;">Business Name:</td><td style="padding: 12px 0; border-bottom: 1px solid #e0e0e0; color: #333;">{business_name}</td></tr>
                     <tr><td style="padding: 12px 0; border-bottom: 1px solid #e0e0e0; font-weight: bold; color: #666;">Contact Email:</td><td style="padding: 12px 0; border-bottom: 1px solid #e0e0e0;"><a href="mailto:{contact_email}" style="color: #7b5cff;">{contact_email}</a></td></tr>
                     <tr><td style="padding: 12px 0; border-bottom: 1px solid #e0e0e0; font-weight: bold; color: #666;">Website:</td><td style="padding: 12px 0; border-bottom: 1px solid #e0e0e0;"><a href="{website}" style="color: #7b5cff;">{website}</a></td></tr>
+                    {social_row}
                     <tr><td style="padding: 12px 0; border-bottom: 1px solid #e0e0e0; font-weight: bold; color: #666;">Industry:</td><td style="padding: 12px 0; border-bottom: 1px solid #e0e0e0; color: #333;">{industry_text}</td></tr>
                     <tr><td style="padding: 12px 0; border-bottom: 1px solid #e0e0e0; font-weight: bold; color: #666;">Overall Score:</td><td style="padding: 12px 0; border-bottom: 1px solid #e0e0e0; color: #333;"><strong>{overall_score}/100</strong></td></tr>
                     <tr><td style="padding: 12px 0; font-weight: bold; color: #666;">Scan ID:</td><td style="padding: 12px 0; color: #999; font-family: monospace; font-size: 12px;">{scan_id}</td></tr>
@@ -191,7 +202,7 @@ def send_contact_request_notification(
             {
                 "from": settings.NOTIFY_EMAIL_FROM,
                 "to": [settings.NOTIFY_EMAIL_TO],
-                "subject": f"Contact Request: {business_name} (Score: {overall_score}/100)",
+                "subject": f"{subject_prefix}Contact Request: {business_name} (Score: {overall_score}/100)",
                 "html": html_content,
                 "reply_to": contact_email,
             }

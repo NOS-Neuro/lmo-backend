@@ -575,3 +575,45 @@ def test_run_scan_rejects_platform_website_before_captcha(monkeypatch):
     assert response.status_code == 400
     assert "own website" in response.json()["error"]
     assert calls == []
+
+
+def test_contact_request_email_tags_social_only_leads(monkeypatch):
+    sent = {}
+
+    monkeypatch.setattr(main.settings, "RESEND_API_KEY", "resend-key")
+    monkeypatch.setattr(main.settings, "NOTIFY_EMAIL_FROM", "from@example.com")
+    monkeypatch.setattr(main.settings, "NOTIFY_EMAIL_TO", "to@example.com")
+    monkeypatch.setattr(email_service.resend.Emails, "send", lambda params: sent.setdefault("params", params) or {"id": "msg_123"})
+
+    ok = email_service.send_contact_request_notification(
+        business_name="Thader Moveis",
+        contact_email="owner@example.com",
+        website="https://www.instagram.com/thadermoveis/",
+        industry=None,
+        scan_id="scan123",
+        overall_score=5,
+    )
+
+    assert ok is True
+    params = sent["params"]
+    assert params["subject"] == "[Social-only] Contact Request: Thader Moveis (Score: 5/100)"
+    assert "Social-only" in params["html"]
+    assert "Instagram profile, no website" in params["html"]
+
+
+def test_run_scan_accepts_social_profile_link(monkeypatch):
+    reset_limiter()
+    configure_scan_success(monkeypatch)
+    monkeypatch.setattr(routes, "verify_turnstile", lambda token, remote_ip=None: True)
+    monkeypatch.setattr(main.settings, "DATABASE_URL", "postgres://db")
+    monkeypatch.setattr(main.settings, "RESEND_API_KEY", "")
+    monkeypatch.setattr(scan_service, "insert_main_scan", lambda **kwargs: None)
+
+    response = request_json(
+        main.app,
+        "POST",
+        "/run_scan",
+        payload=make_payload(website="https://www.instagram.com/thadermoveis/"),
+    )
+
+    assert response.status_code == 200

@@ -7,6 +7,7 @@ from scan_input_rules import (
     check_business_name,
     check_scan_request,
     check_website,
+    social_profile_platform,
 )
 
 
@@ -33,9 +34,6 @@ def test_real_business_names_pass(name):
     [
         ("https://www.youtube.com/@acme", "video or streaming page"),
         ("https://youtu.be/abc123", "video or streaming page"),
-        ("https://www.tiktok.com/", "social media page"),
-        ("https://www.instagram.com/thadermoveis/", "social media page"),
-        ("https://m.facebook.com/acme", "social media page"),
         ("https://x.com/acme", "social media page"),
         ("https://twitter.com/acme", "social media page"),
         ("https://www.linkedin.com/company/acme", "social media page"),
@@ -97,5 +95,60 @@ def test_blocked_platform_matches_subdomains_only_on_dot_boundary():
 
 def test_check_scan_request_reports_name_before_website():
     assert check_scan_request("No Company", "https://www.tiktok.com/") == NAME_MESSAGE
-    assert "social media page" in check_scan_request("Acme", "https://www.tiktok.com/")
+    assert "social media page" in check_scan_request("Acme", "https://www.reddit.com/r/acme")
+    assert check_scan_request("Acme", "https://www.tiktok.com/@acme") is None
     assert check_scan_request("Acme Corp", "https://acme.com") is None
+
+
+@pytest.mark.parametrize(
+    "url,platform",
+    [
+        ("https://www.instagram.com/thadermoveis/", "Instagram"),
+        ("https://instagram.com/thadermoveis?igsh=abc123", "Instagram"),
+        ("https://www.facebook.com/WestwayTents", "Facebook"),
+        ("https://m.facebook.com/westway.tents/", "Facebook"),
+        ("https://www.facebook.com/profile.php?id=100012345678", "Facebook"),
+        ("https://www.tiktok.com/@thadermoveis", "TikTok"),
+        ("https://tiktok.com/@thader.moveis/", "TikTok"),
+    ],
+)
+def test_social_profile_links_are_allowed_and_tagged(url, platform):
+    assert check_website(url) is None
+    assert social_profile_platform(url) == platform
+
+
+@pytest.mark.parametrize(
+    "url,platform",
+    [
+        ("https://www.instagram.com/p/C1abcDEF/", "Instagram"),
+        ("https://www.instagram.com/reel/C1abcDEF/", "Instagram"),
+        ("https://www.instagram.com/reels/C1abcDEF/", "Instagram"),
+        ("https://www.instagram.com/thadermoveis/p/C1abc/", "Instagram"),
+        ("https://www.instagram.com/stories/thadermoveis/123/", "Instagram"),
+        ("https://www.instagram.com/", "Instagram"),
+        ("https://www.facebook.com/watch/?v=123", "Facebook"),
+        ("https://www.facebook.com/acme/posts/123", "Facebook"),
+        ("https://www.facebook.com/acme/videos/123", "Facebook"),
+        ("https://www.facebook.com/share/abc123/", "Facebook"),
+        ("https://www.facebook.com/groups/somegroup", "Facebook"),
+        ("https://www.facebook.com/profile.php", "Facebook"),
+        ("https://www.tiktok.com/@acme/video/7234567890", "TikTok"),
+        ("https://www.tiktok.com/", "TikTok"),
+        ("https://www.tiktok.com/acme", "TikTok"),
+        ("https://www.tiktok.com/discover/pizza", "TikTok"),
+    ],
+)
+def test_social_posts_and_non_profile_pages_are_refused(url, platform):
+    message = check_website(url)
+    assert message is not None
+    assert platform in message
+    assert "profile link" in message
+    assert social_profile_platform(url) is None
+
+
+def test_other_social_and_video_profiles_stay_blocked():
+    assert "video or streaming page" in check_website("https://www.youtube.com/@acme")
+    assert "social media page" in check_website("https://x.com/acme")
+    assert "social media page" in check_website("https://www.linkedin.com/company/acme")
+    assert social_profile_platform("https://www.youtube.com/@acme") is None
+    assert social_profile_platform("https://acme.com/") is None

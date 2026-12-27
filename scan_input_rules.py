@@ -11,6 +11,12 @@ To block another platform, add its domain to the matching category in
 per country (google.ca, amazon.co.uk), add the bare name to
 ``BLOCKED_BRANDS`` instead.
 
+One exception: a business with no website of its own may give the main
+profile link of its Instagram, Facebook or TikTok account
+(instagram.com/handle, facebook.com/handle, tiktok.com/@handle). Links to a
+single post, reel or video on those platforms are still refused. Such scans
+are tagged "social-only" in the lead notification email.
+
 The frontend keeps a copy of these lists in ``src/lib/scan-input-rules.js``
 (lmo-frontend) for instant feedback. This module is the source of truth: keep
 the two in step when you change either.
@@ -21,7 +27,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from typing import Dict, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 # Category label -> domains. The label is used in the visitor-facing message.
@@ -104,9 +110,43 @@ WEBSITE_FORMAT_MESSAGE = (
 )
 WEBSITE_PLATFORM_MESSAGE = (
     "That looks like a {label}. The scan needs your business's own website, "
-    "for example https://yourbusiness.com. No website yet? Contact us and "
-    "we'll help."
+    "for example https://yourbusiness.com. No website yet? The main link to "
+    "your business's Instagram, Facebook or TikTok profile works too."
 )
+SOCIAL_POST_MESSAGE = (
+    "That {platform} link goes to a post, video or other page, not a "
+    "business profile. Please enter your business's own website, or its "
+    "{platform} profile link, for example {example}."
+)
+
+# Platforms whose profile link is accepted when a business has no website.
+# host domain -> (display name, example profile link)
+SOCIAL_PROFILE_PLATFORMS: Dict[str, Tuple[str, str]] = {
+    "instagram.com": ("Instagram", "https://www.instagram.com/yourbusiness"),
+    "facebook.com": ("Facebook", "https://www.facebook.com/yourbusiness"),
+    "tiktok.com": ("TikTok", "https://www.tiktok.com/@yourbusiness"),
+}
+
+# First path segments that are platform pages, not a profile.
+_RESERVED_PROFILE_PATHS = frozenset(
+    {
+        # Instagram
+        "p", "reel", "reels", "tv", "stories", "explore", "accounts", "direct",
+        "about", "legal", "developer", "web", "s",
+        # Facebook
+        "watch", "posts", "groups", "events", "share", "story.php", "photo",
+        "photo.php", "photos", "videos", "permalink.php", "marketplace",
+        "gaming", "login", "login.php", "help", "pages", "hashtag", "search",
+        "home.php", "media", "notes", "fundraisers", "plugins", "dialog",
+        "sharer", "sharer.php", "l.php", "privacy", "policies", "business",
+        "ads", "people", "friends", "messages",
+        # TikTok
+        "video", "discover", "tag", "music", "foryou", "following", "live",
+        "t", "embed", "trending",
+    }
+)
+
+_HANDLE = re.compile(r"^[A-Za-z0-9._-]{1,50}$")
 
 _TLD_LIKE = {"com", "co", "org", "net", "gov", "edu", "ac"}
 
@@ -144,6 +184,42 @@ def blocked_platform(host: str) -> Optional[str]:
     return _brand_label(host)
 
 
+def _social_domain(host: str) -> Optional[str]:
+    for domain in SOCIAL_PROFILE_PLATFORMS:
+        if _domain_matches(host, domain):
+            return domain
+    return None
+
+
+def _is_profile_path(domain: str, path: str, query: str) -> bool:
+    segments = [seg for seg in (path or "").split("/") if seg]
+    if domain == "facebook.com" and segments == ["profile.php"]:
+        ids = parse_qs(query or "").get("id") or [""]
+        return ids[0].isdigit()
+    if len(segments) != 1:
+        return False
+    handle = segments[0]
+    if domain == "tiktok.com":
+        return handle.startswith("@") and bool(_HANDLE.match(handle[1:]))
+    if handle.lower() in _RESERVED_PROFILE_PATHS:
+        return False
+    return bool(_HANDLE.match(handle))
+
+
+def social_profile_platform(url: Optional[str]) -> Optional[str]:
+    """Return "Instagram", "Facebook" or "TikTok" if the URL is an accepted
+    profile link on that platform, else None."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+        host = (parts.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return None
+    social = _social_domain(host)
+    if social and _is_profile_path(social, parts.path, parts.query):
+        return SOCIAL_PROFILE_PLATFORMS[social][0]
+    return None
+
+
 def check_website(url: Optional[str]) -> Optional[str]:
     """Return a visitor-facing message if the URL is not a business's own site."""
     try:
@@ -161,6 +237,13 @@ def check_website(url: Optional[str]) -> Optional[str]:
         return WEBSITE_FORMAT_MESSAGE
     except ValueError:
         pass
+
+    social = _social_domain(host)
+    if social:
+        if _is_profile_path(social, parts.path, parts.query):
+            return None
+        platform, example = SOCIAL_PROFILE_PLATFORMS[social]
+        return SOCIAL_POST_MESSAGE.format(platform=platform, example=example)
 
     label = blocked_platform(host)
     if label:
