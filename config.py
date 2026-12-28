@@ -46,8 +46,12 @@ class Settings(BaseSettings):
         description="OpenAI API key for fallback scanning"
     )
     OPENAI_MODEL: str = Field(
-        default="gpt-4o-mini",
-        description="OpenAI model to use for fallback"
+        default="gpt-6-luna",
+        description="OpenAI model to use for fallback (gpt-4o-mini retires 2027-01-14)"
+    )
+    OPENAI_VALIDATOR_MODEL: str = Field(
+        default="gpt-6-luna",
+        description="OpenAI model used by the answer validator"
     )
 
     # Perplexity settings
@@ -62,10 +66,18 @@ class Settings(BaseSettings):
         description="Perplexity API timeout in seconds (10-300, default: 90)"
     )
     PERPLEXITY_MAX_RETRIES: int = Field(
-        default=2,
+        default=4,
         ge=1,
         le=5,
         description="Maximum Perplexity retries per query"
+    )
+
+    PERPLEXITY_MAX_REQUESTS_PER_SECOND: float = Field(
+        default=1.0,
+        gt=0,
+        le=50,
+        description="Start at most this many Perplexity requests per second across all "
+                    "scan threads (Tier 0 allows about 1 per second; raise after a tier change)"
     )
 
     # Database settings

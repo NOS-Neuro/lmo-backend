@@ -14,7 +14,9 @@ Honesty:
 
 from __future__ import annotations
 
+import random
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -537,6 +539,44 @@ def derive_recommendation(discovery: int, accuracy: int, authority: int) -> Tupl
 # Perplexity client
 # -----------------------------
 
+class _StartRateLimiter:
+    """Spaces out request starts across all threads in this process.
+
+    Perplexity rejects bursts with HTTP 429 (request_rate_limit_exceeded) when
+    more requests start in a second than the account tier allows. Spacing the
+    starts keeps the scan parallel (requests still overlap) without bursting.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next_start = 0.0
+
+    def wait(self) -> None:
+        interval = 1.0 / float(settings.PERPLEXITY_MAX_REQUESTS_PER_SECOND)
+        with self._lock:
+            now = time.monotonic()
+            start_at = max(now, self._next_start)
+            self._next_start = start_at + interval
+        delay = start_at - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+
+_perplexity_limiter = _StartRateLimiter()
+
+
+def _retry_delay(attempt: int, response: Optional[requests.Response] = None) -> float:
+    """Honour Retry-After when the API sends it; otherwise back off with jitter."""
+    if response is not None:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(0.5, float(retry_after)) + random.uniform(0, 0.5)
+            except ValueError:
+                pass
+    return (2 ** attempt) + random.uniform(0, 1.0)
+
+
 class PerplexityClient:
     BASE_URL = "https://api.perplexity.ai/chat/completions"
 
@@ -575,6 +615,7 @@ class PerplexityClient:
 
         last_error = None
         for attempt in range(max_retries):
+            _perplexity_limiter.wait()
             try:
                 r = requests.post(
                     self.BASE_URL,
@@ -588,10 +629,9 @@ class PerplexityClient:
                     if 400 <= r.status_code < 500 and r.status_code != 429:
                         raise RuntimeError(f"Perplexity API error {r.status_code}: {r.text}")
                     # Retry on 429/5xx errors (rate limit / server errors)
-                    last_error = RuntimeError(f"Perplexity API error {r.status_code}: {r.text}")
+                    last_error = RuntimeError(f"Perplexity API error {r.status_code}: {r.text[:300]}")
                     if attempt < max_retries - 1:
-                        wait_time = 2 ** attempt  # Exponential backoff: 1s, 2s, 4s
-                        time.sleep(wait_time)
+                        time.sleep(_retry_delay(attempt, r))
                         continue
                     raise last_error
 
@@ -601,16 +641,14 @@ class PerplexityClient:
             except Timeout as e:
                 last_error = e
                 if attempt < max_retries - 1:
-                    wait_time = 2 ** attempt
-                    time.sleep(wait_time)
+                    time.sleep(_retry_delay(attempt))
                     continue
                 raise RuntimeError(f"Perplexity API timeout after {max_retries} attempts") from e
 
             except RequestException as e:
                 last_error = e
                 if attempt < max_retries - 1:
-                    wait_time = 2 ** attempt
-                    time.sleep(wait_time)
+                    time.sleep(_retry_delay(attempt))
                     continue
                 raise RuntimeError(f"Perplexity API request failed after {max_retries} attempts") from e
 
@@ -630,6 +668,27 @@ class PerplexityClient:
         return answer, hits, data
 
 
+def _post_openai_chat(payload: Dict[str, Any], *, timeout: int) -> requests.Response:
+    """POST to OpenAI chat completions.
+
+    Newer OpenAI models take max_completion_tokens instead of max_tokens, and
+    some only accept the default temperature. Send max_completion_tokens, and
+    if the model rejects temperature, retry once without it.
+    """
+    body = dict(payload)
+    if "max_tokens" in body:
+        body["max_completion_tokens"] = body.pop("max_tokens")
+    headers = {
+        "Authorization": f"Bearer {settings.OPENAI_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    r = requests.post("https://api.openai.com/v1/chat/completions", headers=headers, json=body, timeout=timeout)
+    if r.status_code == 400 and "temperature" in r.text and "temperature" in body:
+        body.pop("temperature", None)
+        r = requests.post("https://api.openai.com/v1/chat/completions", headers=headers, json=body, timeout=timeout)
+    return r
+
+
 def _openai_fallback_answer(
     *, system: str, user: str, max_tokens: int
 ) -> Tuple[str, List[PerplexityHit], Dict[str, Any]]:
@@ -638,10 +697,6 @@ def _openai_fallback_answer(
     Plain OpenAI chat completion with no web search tool, so it returns no
     citations and the answer is not web-verified.
     """
-    headers = {
-        "Authorization": f"Bearer {settings.OPENAI_API_KEY}",
-        "Content-Type": "application/json",
-    }
     payload = {
         "model": settings.OPENAI_MODEL,
         "messages": [
@@ -654,12 +709,7 @@ def _openai_fallback_answer(
         "temperature": 0.2,
         "max_tokens": max_tokens,
     }
-    r = requests.post(
-        "https://api.openai.com/v1/chat/completions",
-        headers=headers,
-        json=payload,
-        timeout=settings.PERPLEXITY_TIMEOUT,
-    )
+    r = _post_openai_chat(payload, timeout=settings.PERPLEXITY_TIMEOUT)
     if r.status_code < 200 or r.status_code >= 300:
         raise RuntimeError(f"OpenAI fallback error {r.status_code}: {r.text}")
     data = r.json()
@@ -708,9 +758,9 @@ class OpenAIValidator:
 
     BASE_URL = "https://api.openai.com/v1/chat/completions"
 
-    def __init__(self, api_key: str, model: str = "gpt-4o-mini", timeout: int = 15):
+    def __init__(self, api_key: str, model: Optional[str] = None, timeout: int = 15):
         self.api_key = api_key
-        self.model = model
+        self.model = model or settings.OPENAI_VALIDATOR_MODEL
         self.timeout = timeout
 
     def validate_answer(
@@ -756,12 +806,7 @@ Evaluate the answer's support from these citations only. Return JSON only."""
         }
 
         try:
-            r = requests.post(
-                self.BASE_URL,
-                headers=headers,
-                json=payload,
-                timeout=self.timeout
-            )
+            r = _post_openai_chat(payload, timeout=self.timeout)
 
             if r.status_code != 200:
                 logger.warning(f"OpenAI validator API error {r.status_code}: {r.text[:200]}")
@@ -866,7 +911,7 @@ def run_real_scan_perplexity(
         "identity": {},  # Will be populated after queries complete
         "validation": {  # Optional OpenAI validator results
             "mode": "openai_validator" if settings.OPENAI_API_KEY else "disabled",
-            "model": "gpt-4o-mini" if settings.OPENAI_API_KEY else None,
+            "model": settings.OPENAI_VALIDATOR_MODEL if settings.OPENAI_API_KEY else None,
             "runs": [],
             "notes": [],
         },
@@ -880,7 +925,7 @@ def run_real_scan_perplexity(
     )
 
     # Define function to run a single query (for parallel execution)
-    def run_single_query(prompt_name: str, question: str) -> Tuple[str, str, str, List[PerplexityHit], Any, int, str]:
+    def run_single_query(prompt_name: str, question: str) -> Tuple[str, str, str, List[PerplexityHit], Any, int, str, Optional[str]]:
         """Execute a single Perplexity query and return results"""
         query_started = time.perf_counter()
         industry_context = f"\nIndustry: {industry}" if industry else ""
@@ -893,10 +938,12 @@ def run_real_scan_perplexity(
             f"- Keep output concise.\n"
         )
 
+        perplexity_error: Optional[str] = None
         try:
             answer, hits, raw = client.chat_web(system=system, user=user, max_tokens=450)
             provider_used = "perplexity"
         except Exception as e:
+            perplexity_error = str(e)[:300]
             if not settings.OPENAI_API_KEY:
                 raise
             logger.warning(
@@ -908,7 +955,7 @@ def run_real_scan_perplexity(
 
         duration_ms = int((time.perf_counter() - query_started) * 1000)
         logger.info("Scan query completed: %s in %sms (provider=%s)", prompt_name, duration_ms, provider_used)
-        return prompt_name, question, answer, hits, raw, duration_ms, provider_used
+        return prompt_name, question, answer, hits, raw, duration_ms, provider_used, perplexity_error
 
     # Execute all queries in parallel for 5-7x speedup
     logger.info("Starting parallel execution of %d queries", len(qs))
@@ -926,7 +973,7 @@ def run_real_scan_perplexity(
         for future in as_completed(future_to_query):
             prompt_name, question = future_to_query[future]
             try:
-                prompt_name, question, answer, hits, raw, duration_ms, provider_used = future.result()
+                prompt_name, question, answer, hits, raw, duration_ms, provider_used, perplexity_error = future.result()
 
                 provider_results.append(
                     ProviderResult(
@@ -947,6 +994,7 @@ def run_real_scan_perplexity(
                         "search_results": [h.__dict__ for h in hits],
                         "raw": raw,
                         "provider": provider_used,
+                        "perplexity_error": perplexity_error,
                     }
                 )
                 query_timings.append(
@@ -956,6 +1004,7 @@ def run_real_scan_perplexity(
                         "duration_ms": duration_ms,
                         "citation_count": len(hits),
                         "provider": provider_used,
+                        "perplexity_error": perplexity_error,
                     }
                 )
             except Exception as e:
@@ -1017,7 +1066,7 @@ def run_real_scan_perplexity(
         try:
             validator = OpenAIValidator(
                 api_key=settings.OPENAI_API_KEY,
-                model="gpt-4o-mini",
+                model=settings.OPENAI_VALIDATOR_MODEL,
                 timeout=15,
             )
 
