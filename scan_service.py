@@ -21,7 +21,7 @@ from db import (
 )
 from email_service import send_contact_request_notification, send_scan_results_email
 from platform_forward import forward_scan_to_platform
-from schemas import QAPair, ScanRequest, ScanResponse
+from schemas import EngineScores, QAPair, ScanRequest, ScanResponse
 
 
 logger = logging.getLogger("vizai")
@@ -385,6 +385,24 @@ def execute_run_scan(
     return result
 
 
+def _engine_scores(engine: str, result_obj: Any, bundle: Dict[str, Any]) -> EngineScores:
+    queries = (bundle.get("timings") or {}).get("queries") or []
+    return EngineScores(
+        engine=engine,
+        model=bundle.get("model"),
+        status="completed",
+        overall_score=int(result_obj.overall_score),
+        discovery_score=int(result_obj.discovery_score),
+        accuracy_score=int(result_obj.accuracy_score),
+        authority_score=int(result_obj.authority_score),
+        visibility_status=result_obj.visibility_status,
+        confidence_level=result_obj.confidence_level,
+        citation_count=sum(int(q.get("citation_count") or 0) for q in queries),
+        questions_answered=sum(1 for q in queries if q.get("status") in {"ok", "fallback"}),
+        questions_without_web_search=sum(1 for q in queries if q.get("status") == "fallback"),
+    )
+
+
 def _perform_scan(
     *,
     scan_id: uuid.UUID,
@@ -402,13 +420,45 @@ def _perform_scan(
     if payload.questions:
         custom_questions = [(q.prompt_name, q.question) for q in payload.questions]
 
-    result_obj, raw_bundle = run_real_scan_perplexity(
+    scan_kwargs = dict(
         business_name=payload.businessName,
         website=str(payload.website),
         industry=payload.industry,
         questions=custom_questions,
         competitors=[{"name": c.name, "website": str(c.website)} for c in (payload.competitors or [])],
     )
+    run_gemini = bool(settings.GEMINI_API_KEY and settings.GEMINI_ENGINE_ENABLED)
+
+    # Gemini runs alongside Perplexity, so the scan takes no longer. Its
+    # result never changes the Perplexity scores; a Gemini failure is non-fatal.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        gemini_future = (
+            executor.submit(run_real_scan_perplexity, engine="gemini", **scan_kwargs) if run_gemini else None
+        )
+        result_obj, raw_bundle = run_real_scan_perplexity(**scan_kwargs)
+
+        gemini_obj = None
+        gemini_bundle: Optional[Dict[str, Any]] = None
+        gemini_error: Optional[str] = None
+        if gemini_future is not None:
+            try:
+                gemini_obj, gemini_bundle = gemini_future.result()
+            except Exception as e:
+                gemini_error = str(e)[:300]
+                logger.warning(
+                    "Gemini engine failed (non-fatal): %s",
+                    gemini_error,
+                    extra={"request_id": request_id, "scan_id": scan_id_str},
+                )
+
+    engine_scores = [_engine_scores("perplexity", result_obj, raw_bundle)]
+    if gemini_obj is not None and gemini_bundle is not None:
+        engine_scores.append(_engine_scores("gemini", gemini_obj, gemini_bundle))
+        raw_bundle["engines"] = {"gemini": gemini_bundle}
+    elif run_gemini:
+        engine_scores.append(EngineScores(engine="gemini", model=settings.GEMINI_MODEL, status="failed"))
+        raw_bundle["engines"] = {"gemini": {"status": "failed", "error": gemini_error}}
+    raw_bundle["engine_scores"] = [e.model_dump() for e in engine_scores]
 
     raw_llm = raw_bundle
     qa_pairs = [
@@ -445,6 +495,7 @@ def _perform_scan(
         entity_status=result_obj.entity_status,
         entity_confidence=result_obj.entity_confidence,
         warnings=result_obj.warnings,
+        engine_scores=engine_scores,
     )
 
     logger.info(
