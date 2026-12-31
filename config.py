@@ -72,6 +72,26 @@ class Settings(BaseSettings):
         description="Maximum Perplexity retries per query"
     )
 
+    # Gemini (second, side-by-side scan engine with Google Search grounding)
+    GEMINI_API_KEY: Optional[str] = Field(
+        default=None,
+        description="Gemini API key; when set, each scan also runs on Gemini and stores its own scores"
+    )
+    GEMINI_MODEL: str = Field(
+        default="gemini-3.5-flash-lite",
+        description="Gemini model used for the side-by-side engine"
+    )
+    GEMINI_TIMEOUT: int = Field(
+        default=90,
+        ge=10,
+        le=300,
+        description="Gemini API timeout in seconds"
+    )
+    GEMINI_ENGINE_ENABLED: bool = Field(
+        default=True,
+        description="Turn the Gemini side-by-side engine off without removing the key"
+    )
+
     PERPLEXITY_MAX_REQUESTS_PER_SECOND: float = Field(
         default=1.0,
         gt=0,

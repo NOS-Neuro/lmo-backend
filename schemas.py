@@ -47,6 +47,22 @@ class QAPair(BaseModel):
     prompt_name: Optional[str] = None
 
 
+class EngineScores(BaseModel):
+    """Scores from one AI engine, so engines can be shown side by side."""
+    engine: str
+    model: Optional[str] = None
+    status: str
+    overall_score: Optional[int] = None
+    discovery_score: Optional[int] = None
+    accuracy_score: Optional[int] = None
+    authority_score: Optional[int] = None
+    visibility_status: Optional[str] = None
+    confidence_level: Optional[str] = None
+    citation_count: Optional[int] = None
+    questions_answered: Optional[int] = None
+    questions_without_web_search: Optional[int] = None
+
+
 class ScanResponse(BaseModel):
     scan_id: Optional[str] = None
     created_at: Optional[str] = None
@@ -72,6 +88,7 @@ class ScanResponse(BaseModel):
     entity_status: Optional[str] = None
     entity_confidence: Optional[int] = None
     warnings: Optional[List[str]] = None
+    engine_scores: Optional[List[EngineScores]] = None
     disclaimer: str = (
         "This scan describes how AI systems currently identify, verify, and cite a business based on the evidence returned. "
         "It is not a business ranking. Fallback mode is an honest AI-assisted estimate."

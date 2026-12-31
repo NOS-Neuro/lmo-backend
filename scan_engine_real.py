@@ -718,6 +718,101 @@ def _openai_fallback_answer(
 
 
 # -----------------------------
+# Gemini client (Google Search grounding, Interactions API)
+# -----------------------------
+
+_GOOGLE_REDIRECT_HOSTS = ("vertexaisearch.cloud.google.com", "google.com")
+
+
+def _gemini_hit(url: str, title: str) -> PerplexityHit:
+    """Turn a Gemini url_citation into a hit whose URL keeps the real domain.
+
+    Grounding citations can point at a Google redirect link, with the source's
+    domain in the title. Scoring counts citation domains, so use the title's
+    domain in that case.
+    """
+    host = _domain(url) if url else ""
+    title = (title or "").strip()
+    looks_like_domain = bool(re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}", title))
+    if (not host or host.endswith(_GOOGLE_REDIRECT_HOSTS)) and looks_like_domain:
+        return PerplexityHit(title=title, url=f"https://{title.lower()}")
+    return PerplexityHit(title=title, url=url or "")
+
+
+class GeminiClient:
+    BASE_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+
+    def __init__(self, api_key: str, model: str, timeout: int):
+        if not api_key:
+            raise ValueError("GEMINI_API_KEY is not set")
+        self.api_key = api_key
+        self.model = model
+        self.timeout = timeout
+
+    def chat_web(
+        self,
+        *,
+        system: str,
+        user: str,
+        max_tokens: int = 650,
+        max_retries: Optional[int] = None,
+    ) -> Tuple[str, List[PerplexityHit], Dict[str, Any]]:
+        max_retries = max_retries or 3
+        headers = {"x-goog-api-key": self.api_key, "Content-Type": "application/json"}
+        payload = {
+            "model": self.model,
+            "system_instruction": system,
+            "input": user,
+            "tools": [{"type": "google_search"}],
+            "generation_config": {"temperature": 0.2, "max_output_tokens": max_tokens},
+        }
+
+        last_error: Optional[Exception] = None
+        r: Optional[requests.Response] = None
+        for attempt in range(max_retries):
+            try:
+                r = requests.post(self.BASE_URL, headers=headers, json=payload, timeout=self.timeout)
+            except (Timeout, RequestException) as e:
+                last_error = e
+                if attempt < max_retries - 1:
+                    time.sleep(_retry_delay(attempt))
+                    continue
+                raise RuntimeError(f"Gemini API request failed after {max_retries} attempts") from e
+
+            if 200 <= r.status_code < 300:
+                break
+            last_error = RuntimeError(f"Gemini API error {r.status_code}: {r.text[:300]}")
+            if (r.status_code == 429 or r.status_code >= 500) and attempt < max_retries - 1:
+                time.sleep(_retry_delay(attempt, r))
+                continue
+            raise last_error
+
+        data = r.json() if r is not None else {}
+        texts: List[str] = []
+        hits: List[PerplexityHit] = []
+        seen: set = set()
+        for step in data.get("steps") or []:
+            if step.get("type") != "model_output":
+                continue
+            for block in step.get("content") or []:
+                if block.get("type") != "text":
+                    continue
+                texts.append(str(block.get("text") or ""))
+                for ann in block.get("annotations") or []:
+                    if ann.get("type") != "url_citation":
+                        continue
+                    hit = _gemini_hit(str(ann.get("url") or ""), str(ann.get("title") or ""))
+                    if hit.url and hit.url not in seen:
+                        seen.add(hit.url)
+                        hits.append(hit)
+
+        answer = "\n".join(t for t in texts if t).strip()
+        if not answer:
+            raise RuntimeError("Gemini API returned no text output")
+        return answer, hits, data
+
+
+# -----------------------------
 # OpenAI Validator (evidence consistency checker ONLY)
 # -----------------------------
 
@@ -870,21 +965,40 @@ def run_real_scan_perplexity(
     industry: Optional[str] = None,
     competitors: Optional[List[Dict[str, Any]]] = None,
     questions: Optional[List[Tuple[str, str]]] = None,
+    engine: str = "perplexity",
 ) -> Tuple[RealScanResult, Dict[str, Any]]:
     """
     Returns:
       (RealScanResult, raw_bundle)
+
+    engine:
+      "perplexity" (default, with the OpenAI no-search fallback) or "gemini"
+      (Google Search grounding, no fallback). Both use the same questions
+      and scoring, so their scores can be shown side by side.
 
     competitors:
       Accepted and stored for future use, but not executed here unless you explicitly want it.
     """
     scan_started = time.perf_counter()
 
-    client = PerplexityClient(
-        api_key=settings.PERPLEXITY_API_KEY,
-        model=settings.PERPLEXITY_MODEL,
-        timeout=settings.PERPLEXITY_TIMEOUT,
-    )
+    if engine == "gemini":
+        client: Any = GeminiClient(
+            api_key=settings.GEMINI_API_KEY,
+            model=settings.GEMINI_MODEL,
+            timeout=settings.GEMINI_TIMEOUT,
+        )
+        primary_model = settings.GEMINI_MODEL
+        engine_label = "gemini_grounded_v1"
+    elif engine == "perplexity":
+        client = PerplexityClient(
+            api_key=settings.PERPLEXITY_API_KEY,
+            model=settings.PERPLEXITY_MODEL,
+            timeout=settings.PERPLEXITY_TIMEOUT,
+        )
+        primary_model = settings.PERPLEXITY_MODEL
+        engine_label = "perplexity_validated_v5"
+    else:
+        raise ValueError(f"Unknown scan engine: {engine}")
 
     biz_domain = _domain(website)
 
@@ -897,9 +1011,9 @@ def run_real_scan_perplexity(
 
     provider_results: List[ProviderResult] = []
     raw_bundle: Dict[str, Any] = {
-        "engine": "perplexity_validated_v5",
-        "provider": "perplexity",
-        "model": settings.PERPLEXITY_MODEL,
+        "engine": engine_label,
+        "provider": engine,
+        "model": primary_model,
         "runs": [],
         "notes": [
             "Discovery/Authority are evidence-based from returned citations.",
@@ -941,10 +1055,10 @@ def run_real_scan_perplexity(
         perplexity_error: Optional[str] = None
         try:
             answer, hits, raw = client.chat_web(system=system, user=user, max_tokens=450)
-            provider_used = "perplexity"
+            provider_used = engine
         except Exception as e:
             perplexity_error = str(e)[:300]
-            if not settings.OPENAI_API_KEY:
+            if engine != "perplexity" or not settings.OPENAI_API_KEY:
                 raise
             logger.warning(
                 "Perplexity query failed for %s (%s); falling back to OpenAI (no web verification)",
@@ -978,7 +1092,7 @@ def run_real_scan_perplexity(
                 provider_results.append(
                     ProviderResult(
                         provider=provider_used,
-                        model=settings.PERPLEXITY_MODEL if provider_used == "perplexity" else settings.OPENAI_MODEL,
+                        model=primary_model if provider_used == engine else settings.OPENAI_MODEL,
                         prompt_name=prompt_name,
                         question=question,
                         answer_text=answer,
@@ -1000,7 +1114,7 @@ def run_real_scan_perplexity(
                 query_timings.append(
                     {
                         "prompt_name": prompt_name,
-                        "status": "ok" if provider_used == "perplexity" else "fallback",
+                        "status": "ok" if provider_used == engine else "fallback",
                         "duration_ms": duration_ms,
                         "citation_count": len(hits),
                         "provider": provider_used,
@@ -1252,8 +1366,8 @@ def run_real_scan_perplexity(
     scoring_started = time.perf_counter()
     metrics: Dict[str, Any] = {
         "engine": raw_bundle["engine"],
-        "provider": "perplexity",
-        "model": settings.PERPLEXITY_MODEL,
+        "provider": engine,
+        "model": primary_model,
         "business_domain": biz_domain,
         "mentions_business_name": bool(mentions_name),
         "mentions_official_domain": bool(mentions_domain),
